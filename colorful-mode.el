@@ -6,7 +6,7 @@
 ;; Maintainer: Shen, Jen-Chieh <jcs090218@gmail.com>
 ;;             Elias G. Perez <eg642616@gmail.com>
 ;; Created: 2024-04-10
-;; Package-Requires: ((emacs "28.1") (compat "31") (cl-lib "1.0"))
+;; Package-Requires: ((emacs "28.1") (compat "31") (seq "2"))
 ;; Homepage: https://github.com/DevelopmentCool2449/colorful-mode
 ;; Keywords: faces, tools, matching, convenience
 ;; Version: 1.2.6
@@ -39,6 +39,9 @@
 (require 'compat)
 (require 'color)
 (require 'colorful-colors)
+
+(declare-function eglot-server-capable "eglot")
+(declare-function eglot-current-server "eglot")
 
 
 ;;;; User Options
@@ -95,11 +98,12 @@ Available functions are:
  - `colorful-add-latex-colors'
  - `colorful-add-ansi-shell-colors'
 
-WARNING: The order of the functions specifies the priority they
-should have to be highlighted first, for example, if you enable
-`colorful-add-emacs-color-names-colors' and `colorful-add-web-color-names-colors' in
-the same major mode, depending on which one was called last, it will
-overwrite the highlighting of the previous call."
+WARNING: The order of the functions specifies the priority they should
+have to be highlighted first, for example, if you enable
+`colorful-add-emacs-color-names-colors' and
+`colorful-add-web-color-names-colors' in the same major mode, depending
+on which one was called last, it will overwrite the highlighting of the
+previous call."
   :type '(repeat
           (choice (cons (choice :tag "Mode(s)" symbol (repeat symbol))
                         (choice :tag "Function(s)" (repeat function)
@@ -166,13 +170,15 @@ Setting this to non-nil can make converted hex inaccurate."
 If set to `only-prog', the colors in `prog-mode' will be highlighted
 only if they are inside a string, this doesn't include `css-mode' and
 derived."
-  :type '(choice boolean (const :tag "Only in prog-modes" only-prog)))
+  :type '(choice boolean (const :tag "Only in prog-modes" only-prog))
+  :safe #'(lambda (value) (and (memq value '(nil t only-prog)) t)))
 
 (defcustom colorful-highlight-in-comments nil
   "If non-nil, colorful will highlight colors inside comments.
 NOTE: If this is set, this will highlight any keyword within the
 comments, including color names, which can be annoying."
-  :type 'boolean)
+  :type 'boolean
+  :safe #'booleanp)
 
 
 ;;;; Internal variables
@@ -436,11 +442,34 @@ CHOICE is used to get kind of color from the user."
                   color-value kind)))
       (list result beg end))))
 
-(defun colorful--colorize-match (color beg end kind face map)
-  "Overlay match with a face from BEG to END.
-The background uses COLOR color value.  The foreground is obtained
-from `readable-foreground-color'."
-  (let ((ov (make-overlay beg end)))
+(defun colorful--colorize-match (color beg end &optional kind)
+  "Create the overlay from BEG to END.
+The background uses COLOR color value.  The foreground is obtained from
+`readable-foreground-color'.
+
+KIND is optional, it specifies the kind of COLOR, it is only used for
+color conversions.
+
+This returns the overlay."
+  (let ((ov (make-overlay beg end))
+        (face (if colorful-use-prefix
+                  (list :foreground color)
+                (list
+                 :foreground (readable-foreground-color color)
+                 :background color
+                 :inherit 'colorful-base)))
+        ;; Make the function for the mouse clicks
+        (map (when colorful-allow-mouse-clicks
+               `(keymap
+                 (mouse-1
+                  . ,(lambda ()
+                       (interactive)
+                       (save-excursion
+                         (goto-char beg)
+                         (call-interactively
+                          (if buffer-read-only
+                              #'colorful-convert-and-copy-color
+                            #'colorful-change-or-copy-color)))))))))
 
     (overlay-put ov 'colorful--overlay t) ; Define colorful overlay tag
     (overlay-put ov 'colorful--color-kind kind) ; Set kind tag
@@ -466,7 +495,8 @@ from `readable-foreground-color'."
       (when colorful-allow-mouse-clicks
         (overlay-put ov 'mouse-face 'highlight)
         (overlay-put ov 'keymap map))
-      (overlay-put ov 'face face)))))
+      (overlay-put ov 'face face)))
+    ov))
 
 (defun colorful--colorize (kind color beg end function)
   "Helper function to colorize each KIND of MATCH with itself.
@@ -483,7 +513,7 @@ and positions to colorize."
            ;; ... and color is in a comment according
            ;; colorful-highlight-in-comments ...
            (or colorful-highlight-in-comments (not (nth 4 (syntax-ppss))))
-           ;; ... and wheter color is in a string according colorful-only-strings.
+           ;; ... and whether color is in a string according colorful-only-strings.
            (or (not colorful-only-strings)
                (when (or (eq colorful--highlight 'prog)
                          (eq colorful-only-strings t))
@@ -498,26 +528,8 @@ and positions to colorize."
              (color (or (car-safe return) return)))
         (when (and color (color-defined-p color))
           (let ((beg (if (consp return) (nth 1 return) beg))
-                (end (if (consp return) (nth 2 return) end))
-                (face (if colorful-use-prefix
-                          (list :foreground color)
-                        (list
-                         :foreground (readable-foreground-color color)
-                         :background color
-                         :inherit 'colorful-base)))
-                ;; Make the function for the mouse clicks
-                (map (when colorful-allow-mouse-clicks
-                       `(keymap
-                         (mouse-1
-                          . ,(lambda ()
-                               (interactive)
-                               (save-excursion
-                                 (goto-char beg)
-                                 (call-interactively
-                                  (if buffer-read-only
-                                      #'colorful-convert-and-copy-color
-                                    #'colorful-change-or-copy-color)))))))))
-            (colorful--colorize-match color beg end kind face map)))))))
+                (end (if (consp return) (nth 2 return) end)))
+            (colorful--colorize-match color beg end kind)))))))
 
 ;;; Fontify functions
 (defun colorful-mode-fontify-region (start end)
@@ -586,10 +598,33 @@ and positions to colorize."
 ;;;; Minor mode definition
 
 ;;;###autoload
+(define-minor-mode colorful-lsp-mode
+  "Minor mode for highlighting LSP server's documentColor colors via eglot.
+LSP-based highlighting requires `eglot' and a LSP server which supports
+`textDocument/documentColor'.  If the current server does not supports
+`textDocument/documentColor' LSP-based highlighting is not performed and
+`colorful-mode' will fallback to regexp highlighting."
+  :global nil
+  (if colorful-lsp-mode
+      (progn
+        (require 'eglot)
+        (if-let* ((serverp (eglot-current-server))
+                  (_ (eglot-server-capable :colorProvider)))
+            (progn
+              (jit-lock-register #'colorful-lsp--fontify-region)
+              (colorful-mode -1))
+          (when serverp
+            (warn "Current server does not support textDocument/documentColor, using regexp highlighting instead."))
+          (colorful-lsp-mode -1)
+          (colorful-mode 1)))
+    (jit-lock-unregister #'colorful-lsp--fontify-region)
+    (remove-overlays nil nil 'colorful--overlay t)))
+
+;;;###autoload
 (define-minor-mode colorful-mode
   "Preview any color in your buffer such as hex, color names, CSS rgb in real time."
   :global nil
-  (if colorful-mode
+  (if (and colorful-mode (not colorful-lsp-mode))
       (progn
         ;; If `colorful-only-strings' is set to `only-prog', check if
         ;; the current major mode is derived from prog-mode for
